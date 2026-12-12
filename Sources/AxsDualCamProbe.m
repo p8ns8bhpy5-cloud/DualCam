@@ -14,7 +14,8 @@ static NSString *const kAxsProbeLogName = @"DualCamProbe.log";
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, copy) NSString *logPath;
 @property (nonatomic, assign) BOOL didDumpTree;
-@property (nonatomic, assign) BOOL didDumpDrawer;
+@property (nonatomic, assign) BOOL lastDrawerPresent;
+@property (nonatomic, assign) NSInteger drawerDumpCount;
 @property (nonatomic, assign) NSInteger tick;
 @end
 
@@ -355,32 +356,76 @@ static NSString *const kAxsProbeLogName = @"DualCamProbe.log";
     return kw;
 }
 
+- (NSArray<UIWindow *> *)axs_allWindows {
+    NSMutableArray<UIWindow *> *arr = [NSMutableArray array];
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+            if ([scene isKindOfClass:[UIWindowScene class]]) {
+                [arr addObjectsFromArray:((UIWindowScene *)scene).windows];
+            }
+        }
+    }
+    if (arr.count == 0) {
+        UIWindow *kw = [UIApplication sharedApplication].keyWindow;
+        if (kw) [arr addObject:kw];
+    }
+    return arr;
+}
+
+- (void)axs_dumpAllWindowsWithTitle:(NSString *)title maxDepth:(NSInteger)maxDepth {
+    NSArray<UIWindow *> *wins = [self axs_allWindows];
+    [self axs_section:title];
+    [self axs_write:[NSString stringWithFormat:@"窗口数=%lu\n", (unsigned long)wins.count]];
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < wins.count; i++) {
+        UIWindow *w = wins[i];
+        [out appendFormat:@"\n--- Window %lu: %@ frame=(%.0f,%.0f,%.0f,%.0f) hidden=%d key=%d ---\n",
+         (unsigned long)i, NSStringFromClass([w class]),
+         w.frame.origin.x, w.frame.origin.y, w.frame.size.width, w.frame.size.height,
+         w.hidden, w.isKeyWindow];
+        [self axs_appendTree:w depth:0 maxDepth:maxDepth out:out];
+    }
+    [self axs_write:out];
+    [self axs_write:[NSString stringWithFormat:@"[%@ 完成]\n", title]];
+}
+
 - (void)axs_tick {
     self.tick++;
     UIWindow *win = [self axs_keyWindow];
     if (!win) {
-        if (self.tick > 120) [self axs_stopTimer];
+        if (self.tick > 300) [self axs_stopTimer];
         return;
     }
 
     if (!self.didDumpTree) {
         self.didDumpTree = YES;
-        [self axs_dumpViewTree:win.rootViewController.view depth:0 maxDepth:14
-                         title:@"主视图层级（首次出现）"];
+        [self axs_dumpAllWindowsWithTitle:@"主视图层级（首次出现，全部窗口）" maxDepth:14];
     }
 
-    if (!self.didDumpDrawer) {
-        UIView *drawer = [self axs_findViewOfClass:@"CAMControlDrawer" inView:win];
-        if (drawer) {
-            self.didDumpDrawer = YES;
-            [self axs_dumpDrawer:drawer];
-            [self axs_stopTimer];
-            return;
-        }
+    UIView *drawer = [self axs_findViewOfClass:@"CAMControlDrawer" inView:win];
+    BOOL present = (drawer != nil);
+    // 抽屉每次“从无到有”出现（上滑）都 dump 一次，最多 3 次，覆盖展开菜单/切换。
+    if (present && !self.lastDrawerPresent && self.drawerDumpCount < 3) {
+        self.drawerDumpCount++;
+        NSInteger seq = self.drawerDumpCount;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            @try {
+                UIWindow *w2 = [self axs_keyWindow];
+                if (!w2) return;
+                UIView *d2 = [self axs_findViewOfClass:@"CAMControlDrawer" inView:w2];
+                if (!d2) return;
+                [self axs_dumpAllWindowsWithTitle:
+                 [NSString stringWithFormat:@"完整窗口层级（抽屉第 %ld 次出现，已等 1s 布局）", (long)seq]
+                                          maxDepth:16];
+                [self axs_dumpDrawer:d2];
+            } @catch (__unused NSException *e) {}
+        });
     }
+    self.lastDrawerPresent = present;
 
-    if (self.tick > 120) {
-        [self axs_write:@"\n[120 秒内未检测到 CAMControlDrawer 实例，停止轮询]\n"];
+    if (self.tick > 300) {
+        [self axs_write:@"\n[300 秒轮询结束]\n"];
         [self axs_stopTimer];
     }
 }

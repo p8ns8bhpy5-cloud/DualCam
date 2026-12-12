@@ -1,0 +1,9 @@
+Package: com.axs.dualcam
+Name: 双屏拍摄
+Version: 5.2.0
+Architecture: iphoneos-arm64
+Description: 原生相机前后双摄同录：画中画/上下/左右三布局，小窗可拖动缩放互换，合成单个视频。
+Maintainer: Axs
+Author: Axs
+Section: Axs-Tweaks
+Depends: mobilesubstrate (>= 0.9.5000)

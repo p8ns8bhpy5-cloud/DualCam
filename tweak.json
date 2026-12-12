@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "name": "DualCam",
+  "id": "dualcam",
+  "display_name": "双屏拍摄",
+  "class_prefix": "AxsDualCam",
+  "symbol_prefix": "axs_dualcam",
+  "package": "com.axs.dualcam",
+  "bundle": "com.apple.camera",
+  "sdk_version": "16.5",
+  "minimum_ios": "16.0",
+  "preferences": false,
+  "slider": false,
+  "github_actions": true
+}

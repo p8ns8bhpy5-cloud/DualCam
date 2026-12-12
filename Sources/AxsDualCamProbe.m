@@ -2,16 +2,17 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
-#import <dlfcn.h>
 #import <mach-o/dyld.h>
 #import <sys/sysctl.h>
 
-static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log";
+static NSString *const kAxsProbeLogName = @"DualCamProbe.log";
 
 @interface AxsDualCamProbe ()
 @property (nonatomic, strong) NSFileHandle *handle;
+@property (nonatomic, strong) NSLock *writeLock;
 @property (nonatomic, strong) dispatch_queue_t queue;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, copy) NSString *logPath;
 @property (nonatomic, assign) BOOL didDumpTree;
 @property (nonatomic, assign) BOOL didDumpDrawer;
 @property (nonatomic, assign) NSInteger tick;
@@ -40,6 +41,7 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
     self = [super init];
     if (self) {
         _queue = dispatch_queue_create("com.axs.dualcam.probe", DISPATCH_QUEUE_SERIAL);
+        _writeLock = [[NSLock alloc] init];
     }
     return self;
 }
@@ -47,31 +49,45 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
 #pragma mark - 日志
 
 - (void)axs_openLog {
-    @try {
-        [[NSFileManager defaultManager] createDirectoryAtPath:@"/var/mobile/Library"
-                                  withIntermediateDirectories:YES attributes:nil error:nil];
-        [[NSData data] writeToFile:kAxsProbeLogPath atomically:YES];
-        self.handle = [NSFileHandle fileHandleForWritingAtPath:kAxsProbeLogPath];
-        [self axs_write:@"\n\n================ DualCam Probe 启动 ================\n"];
-    } @catch (__unused NSException *e) {
-        self.handle = nil;
+    // 优先 /var/mobile/Library（YinCamera 已验证相机进程可写），失败回退 Media。
+    NSArray<NSString *> *candidates = @[
+        @"/var/mobile/Library/DualCamProbe.log",
+        @"/var/mobile/Media/DualCamProbe.log",
+        @"/var/mobile/DualCamProbe.log",
+    ];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *path in candidates) {
+        @try {
+            NSString *dir = [path stringByDeletingLastPathComponent];
+            [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([[NSData data] writeToFile:path atomically:YES]) {
+                self.logPath = path;
+                self.handle = [NSFileHandle fileHandleForWritingAtPath:path];
+                break;
+            }
+        } @catch (__unused NSException *e) {}
     }
+    [self axs_write:@"\n\n================ DualCam Probe 启动 ================\n"];
+    [self axs_write:[NSString stringWithFormat:@"日志文件: %@\n", self.logPath ?: @"<无法创建，将仅尝试兜底>"]];
 }
 
 - (void)axs_write:(NSString *)text {
     if (!text) return;
     @try {
         NSData *data = [text dataUsingEncoding:NSUTF8StringEncoding];
+        [self.writeLock lock];
         if (self.handle) {
             [self.handle writeData:data];
-        } else {
-            // 兜底：直接追加写文件
-            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:kAxsProbeLogPath];
+        } else if (self.logPath) {
+            NSFileHandle *h = [NSFileHandle fileHandleForWritingAtPath:self.logPath];
             [h seekToEndOfFile];
             [h writeData:data];
             [h closeFile];
         }
-    } @catch (__unused NSException *e) {}
+        [self.writeLock unlock];
+    } @catch (__unused NSException *e) {
+        @try { [self.writeLock unlock]; } @catch (__unused NSException *e2) {}
+    }
 }
 
 - (void)axs_section:(NSString *)title {
@@ -112,8 +128,7 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
         const char *name = _dyld_get_image_name(i);
         if (name) {
             NSString *n = [NSString stringWithCString:name encoding:NSUTF8StringEncoding];
-            if ([n.lowercaseString containsString:@"cameraui"] ||
-                [n.lowercaseString containsString:@"cameraui"]) {
+            if ([n.lowercaseString containsString:@"cameraui"]) {
                 [images addObject:n];
             }
         }
@@ -148,15 +163,13 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
             @"s": @"short", @"S": @"unsigned short", @"i": @"int", @"I": @"unsigned int",
             @"l": @"long", @"L": @"unsigned long", @"q": @"long long", @"Q": @"unsigned long long",
             @"f": @"float", @"d": @"double", @"@": @"id", @"#": @"Class",
-            @":": @"SEL", @"*": @"char *", @"^": @"pointer",
+            @":": @"SEL", @"*": @"char *",
         };
     });
     if (map[s]) return map[s];
-    // 对象类型 @"UIView"
     if ([s hasPrefix:@"@\""] && [s hasSuffix:@"\""]) {
         return [s substringWithRange:NSMakeRange(2, s.length - 3)];
     }
-    // 结构体 {CGSize=dd} / 联合体
     if ([s hasPrefix:@"{"] || [s hasPrefix:@"("]) {
         NSRange eq = [s rangeOfString:@"="];
         if (eq.location != NSNotFound) {
@@ -164,38 +177,35 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
         }
         return s;
     }
+    if ([s hasPrefix:@"^"]) {
+        return [NSString stringWithFormat:@"%@ *", [self axs_decodeType:[[s substringFromIndex:1] UTF8String]]];
+    }
     return s;
 }
 
 - (NSString *)axs_methodSignature:(Method)m isClass:(BOOL)isClass {
     SEL sel = method_getName(m);
     NSString *selName = NSStringFromSelector(sel);
-    const char *typeEnc = method_getTypeEncoding(m);
-    NSString *ret = @"?";
-    NSMutableArray *argTypes = [NSMutableArray array];
-    if (typeEnc) {
-        // 第一段是返回类型，之后每段是一个参数（含栈偏移，需跳过数字）
-        NSString *enc = [NSString stringWithUTF8String:typeEnc];
-        NSScanner *sc = [NSScanner scannerWithString:enc];
-        NSString *token = nil;
-        [sc scanUpToCharactersFromSet:[NSCharacterSet decimalDigitCharacterSet] intoString:&token];
-        if (token) ret = [self axs_decodeType:token.UTF8String];
-        while (!sc.isAtEnd) {
-            NSString *num = nil;
-            [sc scanCharactersFromSet:[NSCharacterSet decimalDigitCharacterSet] intoString:&num];
-            NSString *t = nil;
-            [sc scanUpToCharactersFromSet:[NSCharacterSet decimalDigitCharacterSet] intoString:&t];
-            if (t.length) [argTypes addObject:[self axs_decodeType:t.UTF8String]];
-        }
+
+    char retBuf[256] = {0};
+    method_getReturnType(m, retBuf, sizeof(retBuf));
+    NSString *ret = [self axs_decodeType:retBuf];
+
+    unsigned int nargs = method_getNumberOfArguments(m);
+    NSMutableArray<NSString *> *argTypes = [NSMutableArray array];
+    // 0=self, 1=_cmd；显式参数从 2 开始
+    for (unsigned int i = 2; i < nargs; i++) {
+        char argBuf[256] = {0};
+        method_getArgumentType(m, i, argBuf, sizeof(argBuf));
+        [argTypes addObject:[self axs_decodeType:argBuf]];
     }
-    // 把 selector 拆成 方法名:参数名: 形式，拼上类型
+
     NSMutableString *sig = [NSMutableString stringWithFormat:@"%@ (%@)", isClass ? @"+" : @"-", ret];
-    NSArray *parts = [selName componentsSeparatedByString:@":"];
+    NSArray<NSString *> *parts = [selName componentsSeparatedByString:@":"];
     NSUInteger argIdx = 0;
     for (NSUInteger i = 0; i < parts.count; i++) {
-        NSString *part = parts[i];
         if (i == 0) {
-            [sig appendString:part];
+            [sig appendString:parts[i]];
         } else {
             [sig appendString:@":"];
             if (argIdx < argTypes.count) {
@@ -222,8 +232,7 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
             @"AVCaptureVideoDataOutput", @"AVCaptureAudioDataOutput",
             @"AVCaptureMovieFileOutput", @"AVCapturePhotoOutput",
             @"AVCaptureConnection", @"AVCaptureInputPort",
-            @"AVCaptureVideoPreviewLayer", @"AVCaptureVideoDataOutputSampleBufferDelegate",
-            @"AVCaptureAudioDataOutputSampleBufferDelegate",
+            @"AVCaptureVideoPreviewLayer",
         ];
     });
     if ([avWhitelist containsObject:name]) return YES;
@@ -233,7 +242,7 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
         kw = @[@"Drawer", @"Viewfinder", @"CaptureController", @"CaptureEngine",
                @"MultiCam", @"PictureInPicture", @"Pip", @"OverlayView",
                @"PreviewLayer", @"ControlDrawer", @"BottomBar", @"ShutterControl",
-               @"ElapsedTime", @"ShutterButton", @"ModeDial"];
+               @"ElapsedTime", @"ShutterButton", @"ModeDial", @"CameraController"];
     });
     for (NSString *k in kw) {
         if ([name rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
@@ -265,7 +274,6 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
                 if (sup) [line appendFormat:@" : %@", NSStringFromClass(sup)];
                 [line appendString:@"\n"];
 
-                // 协议
                 unsigned int pcount = 0;
                 Protocol *__unsafe_unretained *protos = class_copyProtocolList(cls, &pcount);
                 if (pcount > 0) {
@@ -277,7 +285,6 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
                     free(protos);
                 }
 
-                // ivars
                 unsigned int icount = 0;
                 Ivar *ivars = class_copyIvarList(cls, &icount);
                 if (icount > 0) {
@@ -291,7 +298,6 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
                     free(ivars);
                 }
 
-                // 实例方法
                 unsigned int mcount = 0;
                 Method *methods = class_copyMethodList(cls, &mcount);
                 if (mcount > 0) {
@@ -302,7 +308,6 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
                     free(methods);
                 }
 
-                // 类方法
                 Class meta = object_getClass(cls);
                 unsigned int ccount = 0;
                 Method *cmethods = class_copyMethodList(meta, &ccount);
@@ -358,13 +363,12 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
         return;
     }
 
-    // 首次：dump 主视图树
     if (!self.didDumpTree) {
         self.didDumpTree = YES;
-        [self axs_dumpViewTree:win.rootViewController.view depth:0 maxDepth:14 title:@"主视图层级（首次出现）"];
+        [self axs_dumpViewTree:win.rootViewController.view depth:0 maxDepth:14
+                         title:@"主视图层级（首次出现）"];
     }
 
-    // 检测 CAMControlDrawer 实例
     if (!self.didDumpDrawer) {
         UIView *drawer = [self axs_findViewOfClass:@"CAMControlDrawer" inView:win];
         if (drawer) {
@@ -440,21 +444,30 @@ static NSString *const kAxsProbeLogPath = @"/var/mobile/Library/DualCamProbe.log
     } @catch (__unused NSException *e) {}
 }
 
+- (Ivar)axs_ivarInHierarchy:(Class)cls name:(NSString *)name {
+    Class c = cls;
+    while (c) {
+        Ivar iv = class_getInstanceVariable(c, name.UTF8String);
+        if (iv) return iv;
+        c = class_getSuperclass(c);
+    }
+    return nil;
+}
+
 - (void)axs_dumpDrawer:(UIView *)drawer {
     [self axs_section:@"★ CAMControlDrawer 实例完整层级"];
     NSMutableString *out = [NSMutableString string];
     [self axs_appendTree:drawer depth:0 maxDepth:20 out:out];
     [self axs_write:out];
 
-    // 安全读取关键 ivar 的类名/描述
     [self axs_section:@"CAMControlDrawer 关键 ivar"];
     NSArray *keys = @[@"_controlMap", @"__scrollView", @"_visibleControlTypes",
                       @"_expandedControl", @"_delegate", @"_presentationDelegate",
                       @"_layoutStyle", @"_orientation", @"_exposureSlider",
-                      @"_apertureSlider", @"_filterScrubberView"];
+                      @"_filterScrubberView", @"_intensitySlider", @"_lowLightSlider"];
     for (NSString *key in keys) {
         @try {
-            Ivar iv = class_getInstanceVariable([drawer class], key.UTF8String);
+            Ivar iv = [self axs_ivarInHierarchy:[drawer class] name:key];
             if (!iv) {
                 [self axs_write:[NSString stringWithFormat:@"%@ = <无此 ivar>\n", key]];
                 continue;
